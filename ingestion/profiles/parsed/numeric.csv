@@ -1,0 +1,4 @@
+column,min,max,mean,stddev,p25_p50_p75
+numPlies,0.0,601.0,66.43,30.54,"45.0, 63.0, 84.0"
+whiteClock (length),0.0,301.0,33.42,15.31,"23.0, 32.0, 42.0"
+blackClock (length),0.0,300.0,32.91,15.32,"22.0, 31.0, 42.0"

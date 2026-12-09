@@ -1,0 +1,674 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage[section]{placeins}
+\usepackage{caption}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+\graphicspath{{../charts/}}
+\newcommand{\pp}{\,pp}
+
+\lstset{basicstyle=\ttfamily\scriptsize, breaklines=true, frame=single,
+        columns=fullflexible, keepspaces=true}
+
+\tikzset{
+  box/.style={draw, rounded corners, align=center, minimum height=1.1cm,
+              text width=2.35cm, font=\small},
+  store/.style={box, fill=gray!12},
+  arr/.style={-{Stealth[length=2.2mm]}, thick},
+}
+
+\title{Chess Stress\\[4pt]
+\large Tilt, Churn, and Matchmaking on Lichess:\\
+What 109 Million Online Chess Games Say About Losing Streaks}
+\author{Natiq Khan\\[2pt]
+\small Course project, Big Data Application Development (CSCI-GA.2437), New York University}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Players of online games describe \emph{tilt}: after a few losses they play worse,
+queue again in frustration, or quit. We test this on every rated standard game played on
+Lichess from July to September 2019 (108.9 million games, 868 thousand players) using
+Spark on NYU Dataproc. We first show that the Elo formula, the usual baseline, is
+miscalibrated on Lichess: underdogs score up to twice what it predicts. We therefore
+measure performance against a data-driven expected score. Against this baseline,
+performance falls steadily with each consecutive loss in a session, from $+0.27$
+percentage points (pp) above expectation with no losing streak to $-2.9$\pp{} after six or
+more losses. Part of this decline reflects \emph{which} players are on losing streaks:
+compared with the same player's other games, the effect is about half as large and is
+concentrated in slow time controls ($-3.9$\pp{} after four or more losses in classical,
+$-1.3$\pp{} in rapid) and in very long streaks, while in bullet it disappears. A loss raises
+the chance that a player ends the session by 22\% compared with a win. Whether a player
+leaves the site for good, however, is predicted by activity alone (test AUC 0.92 with
+gradient-boosted trees); adding loss and streak features improves the AUC by only
+0.002. Tilt costs a session, not a player.
+\end{abstract}
+
+\section{Introduction}
+
+Online games depend on two things: players who keep coming back, and matches that feel
+fair. Chess is a convenient place to study both, because the Lichess Open Database
+publishes every rated game with both players' ratings, the result, the time control, and
+the clock time after every move~\cite{lichessdb}. We ask three questions:
+
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+  \item \textbf{Matchmaking.} How well do ratings predict results, across time controls and
+        skill levels, and how close are the pairings players actually get?
+  \item \textbf{Tilt.} After a losing streak within a session, do players perform worse than
+        their rating predicts? Do they start the next game faster (``rage-queue'')?
+  \item \textbf{Churn.} Do losses make players stop --- for the session, and for good?
+\end{enumerate}
+
+\noindent Our contributions are:
+\begin{itemize}
+  \item A Spark pipeline that turns 231\,GB of raw PGN text into a 218-million-row table
+        of per-player game histories with sessions and streaks, using window functions.
+  \item Evidence that the Elo expected-score formula overrates favorites on Lichess, and
+        that using it as a baseline \emph{hides} the tilt effect. We replace it with a
+        calibrated expectation measured from the data.
+  \item A within-player robustness check showing that tilt is real in slow games and
+        long streaks, but that in fast games most of the apparent effect comes from
+        differences between players; a session-level stopping effect; and an MLlib
+        churn model showing that results and streaks add almost nothing to activity.
+\end{itemize}
+
+\section{Related Work}
+
+The Elo system~\cite{elo1978} predicts the expected score of a player rated $R$
+against an opponent rated $R'$ as $E = 1/(1 + 10^{(R'-R)/400})$. Lichess rates players
+with Glicko-2~\cite{glickman2012}, which also tracks a rating deviation, so the Elo
+formula is only an approximation of what Lichess ratings mean. Chowdhary, Iacopini, and
+Battiston~\cite{chowdhary2023} analyzed over 120 million Lichess games and found that
+losses cluster into streaks more than chance predicts, especially among beginners; the
+topic is also discussed in the Lichess community~\cite{balas2025}. Their work studies
+whether streaks occur; we compare each game with a rating-based expectation, ask how
+large the effect is in each time control, and link streaks to whether players keep playing.
+
+\section{Data}
+
+We use the Lichess Open Database~\cite{lichessdb} (public, CC0) for July, August, and
+September 2019: three monthly files, 32\,GB compressed and 231\,GB as PGN text, with
+109{,}469{,}619 games. Ingestion, profiling, and cleaning are described in a separate
+report (\texttt{ingestion/report/report.pdf}) and are summarized here. Cleaning removed abandoned, unfinished,
+correspondence (no clock), and bot games and games without a rating change, keeping
+108{,}923{,}423 games (99.5\%) and 867{,}822 players. It also normalized the event field
+into a \texttt{speed} (UltraBullet, Bullet, Blitz, Rapid, Classical) and a tournament flag,
+lowercased player names, converted the result to white's score (1, 0.5, 0), and parsed
+the per-move clock times into arrays of seconds.
+
+Lichess rates each speed separately, so all player-level analysis is done per
+(player, speed). Speeds by share of games: blitz 47.7\%, bullet 36.0\%, rapid 11.8\%,
+classical 3.5\%, UltraBullet 1.0\%; 10.7\% of games are tournament games.
+
+\section{System and Methods}
+
+\subsection{Pipeline}
+
+All code is Scala, run with \texttt{spark-shell} (Spark 3.5.3) on the NYU Dataproc
+cluster, reading and writing Parquet on HDFS (Figure~\ref{fig:pipeline}).
+
+\begin{figure}[!htb]
+\centering
+\begin{tikzpicture}[node distance=0.45cm]
+  \node[store] (a) {HDFS\\raw PGN\\(231\,GB)};
+  \node[box, right=of a] (b) {\texttt{Ingest}\\RDD, one game\\per record};
+  \node[box, right=of b] (c) {\texttt{Clean}\\DataFrames};
+  \node[store, right=of c] (d) {HDFS\\\texttt{clean}\\108.9M games};
+  \node[box, below=0.8cm of d] (e) {\texttt{PlayerGames}\\window\\functions};
+  \node[store, left=of e] (f) {HDFS\\\texttt{player\_games}\\217.8M rows};
+  \node[box, left=of f, text width=4.9cm] (g) {\texttt{Matchmaking}, \texttt{Tilt},
+     \texttt{TiltWithin} (Spark SQL)\\ \texttt{Churn} (MLlib)};
+  \draw[arr] (a) -- (b); \draw[arr] (b) -- (c); \draw[arr] (c) -- (d);
+  \draw[arr] (d) -- (e); \draw[arr] (e) -- (f); \draw[arr] (f) -- (g);
+  \draw[arr] ([xshift=0.35cm]d.south west) -- ++(0,-0.4) -| ([xshift=1.4cm]g.north);
+\end{tikzpicture}
+\caption{Data flow. \texttt{Matchmaking} reads the clean games table; the other
+analyses read the per-player table.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Per-player game histories}
+\label{sec:pg}
+
+\texttt{PlayerGames.scala} turns each game into two rows, one from each player's side,
+with the player's rating, the opponent's rating, the color, the score, and the game's
+duration. Duration is computed from the clocks: each side used
+$\text{base} + \text{increment}\times\text{moves} - \text{last clock reading}$ seconds.
+The rows are then ordered by a window \texttt{partitionBy(player, speed).orderBy(startTime,
+gameId)}, which gives:
+
+\begin{itemize}
+  \item \textbf{Sessions.} A new session starts when more than 30 minutes pass between
+        the starts of two consecutive games. A running sum of this ``new session'' flag is
+        the session ID. A game \emph{ends a session} if the player's next game in that
+        speed starts more than 30 minutes later, or never.
+  \item \textbf{Idle time.} The time between the end of the previous game (its start plus
+        its duration) and the start of this one.
+  \item \textbf{Streaks.} A gaps-and-islands computation: a running sum that increases at
+        every game that is not a loss (or starts a session) assigns each run of losses a
+        group; a running count of losses within the group is the length of the losing
+        streak that ends at this game. Lagging it by one game gives the streak the player
+        \emph{brings into} the game (0 at the start of a session). Win streaks are
+        computed the same way.
+\end{itemize}
+
+\begin{lstlisting}[language=Scala]
+val byPlayer = Window.partitionBy("player", "speed").orderBy("startTime", "gameId")
+lossGrp         = sum(when(isLoss === 0 || newSession === 1, 1).otherwise(0)).over(byPlayer ...)
+lossStreak      = sum(isLoss).over(Window.partitionBy("player", "speed", "lossGrp") ...)
+priorLossStreak = when(newSession === 1, 0).otherwise(lag("lossStreak", 1).over(byPlayer))
+\end{lstlisting}
+
+\noindent The output has 217{,}846{,}846 rows (exactly twice the number of games) and is
+partitioned by month.
+
+\subsection{A calibrated expected score}
+\label{sec:calib}
+
+To ask whether a player did worse than expected, we need an expected score. Section~\ref{sec:mm}
+shows that the Elo formula overrates the stronger player on Lichess. This matters for tilt:
+a player on a losing streak has often lost rating and is more often the underdog, and
+underdogs beat the Elo formula. The Elo formula would therefore make losing streaks look
+like \emph{over}-performance.
+
+We instead measure the expectation from the data. Each player-game gets a bin of the
+rating gap (player minus opponent, in 25-point bins, capped at $\pm 600$). The expected
+score of a game is the mean score of all player-games with the same speed, color, and gap
+bin ($5\times2\times49$ cells, computed with one \texttt{groupBy} and joined back with a
+broadcast join). The \textbf{residual} of a game is its score minus this expectation; a
+player who performs exactly as players with the same rating gap usually do has a mean
+residual of 0. We report residuals in percentage points (pp) of score: $-1$\pp{} means
+scoring 0.01 less per game than expected, i.e.\ one extra lost game in 100.
+
+\subsection{Tilt measures}
+
+\texttt{Tilt.scala} averages the residual by the losing (or winning) streak a player
+brings into the game, with standard errors. To avoid new accounts with provisional
+ratings, it uses only \emph{established} games: a player's 21st game or later in that
+speed during the three months (197{,}963{,}941 player-games). It also groups by speed and
+rating band, measures idle time before the next game after a loss versus a win, and
+computes the share of games after which the player ends the session.
+
+\subsection{Within-player robustness check}
+\label{sec:within}
+
+A residual below zero after losing streaks could be explained without any tilt. A player
+whose rating is currently too high for their real strength (they are getting worse, or
+were lucky earlier) loses more often, so has more losing streaks, \emph{and} scores
+below expectation in every game. \texttt{TiltWithin.scala} removes this: it compares each
+game with the same player's other established games in that speed. The within-player
+residual is the game's residual minus the player's mean residual over all their
+\emph{other} games (a leave-one-out mean). Any constant mis-rating of a player cancels
+out. The earlier losses of the streak are part of that player's other games and lower
+their mean, so this check, if anything, understates a tilt effect.
+
+\subsection{Churn model}
+\label{sec:churnmethod}
+
+\texttt{Churn.scala} builds one row per player from games before September 1, 2019 and
+keeps players with at least 10 games (518{,}741 players). The label is 1 if the player
+plays no game at all in September (any speed). Features come in two groups:
+\begin{itemize}
+  \item \textbf{Activity (9):} games, active days, days since the last game, share of games
+        in the last 31 days, sessions, games per session, mean rating, bullet share, blitz
+        share.
+  \item \textbf{Results and streaks (6):} mean score, mean residual, rating change, longest
+        losing streak, share of sessions that end on a loss, mean residual after three or
+        more losses.
+\end{itemize}
+Each model is an MLlib pipeline (vector assembler, standard scaler, then logistic
+regression or gradient-boosted trees with 40 trees of depth 5), trained on a random 80\% of players (seed 42)
+and evaluated by area under the ROC curve on the other 20\%. We train each model type
+with the activity features alone and with all 15 features; the difference measures what
+results and streaks add.
+
+\subsection{Spark design choices}
+\label{sec:spark}
+
+Table~\ref{tab:spark} lists the Spark techniques the pipeline relies on and why each was
+chosen.
+
+\begin{table}[!htb]
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{8.6cm}@{}}
+\toprule
+\textbf{Technique} & \textbf{Where} & \textbf{Why} \\
+\midrule
+RDD with a custom Hadoop record delimiter (\texttt{newAPIHadoopFile}) & \texttt{Ingest} &
+  Setting \texttt{textinputformat.record.delimiter} to \texttt{"\textbackslash n\textbackslash n[Event "}
+  makes each record one whole multi-line game, while HDFS blocks still split into parallel tasks. \\
+Case class, then DataFrame & \texttt{Ingest} &
+  Parsing free text is easiest with Scala code on an RDD; converting the typed records to a
+  DataFrame gives a schema and Parquet output for every later step. \\
+Accumulator & \texttt{Ingest} &
+  Counts unparseable records on the executors and reports the total to the driver, without a
+  second pass over the data. \\
+Parquet, partitioned by month & all outputs &
+  Columnar storage: each analysis reads only the columns it selects (\texttt{Matchmaking} reads
+  only 5 columns of the clean table). Month partitions match how the data arrives. \\
+Window functions (\texttt{lag}, \texttt{lead}, \texttt{row\_number}, running \texttt{sum}) &
+  \texttt{PlayerGames} &
+  Sessions, idle time, and streaks depend on a player's previous games. One shuffle by
+  (player, speed) puts each history in one partition, sorted, instead of self-joins. \\
+Gaps-and-islands with two windows & \texttt{PlayerGames} &
+  A running sum defines a group per run of losses; a second window counts within the group.
+  This computes streak lengths in parallel without a sequential loop per player. \\
+Broadcast join & \texttt{PlayerGames} &
+  The calibration table has at most 490 rows (5 speeds $\times$ 2 colors $\times$ 49 gap bins), so it is copied to every executor and joined to
+  218 million rows without shuffling the large side. \\
+\texttt{cache()} & \texttt{Matchmaking}, \texttt{Tilt}, \texttt{TiltWithin}, \texttt{Churn} &
+  Each script computes several aggregations over the same filtered table; caching it avoids
+  re-reading and re-filtering Parquet for each one. \\
+Approximate aggregates (\texttt{percentile\_approx}, \texttt{approx\_count\_\allowbreak distinct}) &
+  \texttt{Profile}, \texttt{Tilt}, \texttt{Matchmaking} &
+  Exact quantiles need a global sort; approximate ones run in one pass with bounded memory. \\
+MLlib \texttt{Pipeline} & \texttt{Churn} &
+  Assembler, scaler, and model are fitted together on the training split only, so test data
+  never influences the scaling. \\
+Small outputs through the driver (\texttt{coalesce(1)}) & all results &
+  Result tables have at most a few hundred rows, so one CSV file each is safe even with the
+  driver's small memory limit (below). \\
+Shuffle-partition setting & \texttt{run\_\allowbreak analytics.sh} &
+  400 partitions for the full data, 8 for the one-day test sample, where 400 tiny tasks
+  made a run take far longer than the work itself. \\
+\bottomrule
+\end{tabular}
+\caption{Spark techniques used and the reason for each.}
+\label{tab:spark}
+\end{table}
+
+\subsection{Running on the shared cluster}
+
+The NYU cluster limits each user to 3\,GB of memory on the master node, where the Spark
+driver runs in client mode. All scripts therefore use a 1.2\,GB driver with little UI
+history, keep all large work on executors (8 executors $\times$ 4 cores, 8\,GB each), and
+write only small, aggregated results through the driver (\texttt{coalesce(1)} on tables
+of at most a few hundred rows). Window functions over 218 million rows shuffle by
+(player, speed); with 400 shuffle partitions \texttt{PlayerGames} ran in about 7.5 minutes,
+\texttt{Matchmaking} and \texttt{Tilt} in about 4 minutes each, and \texttt{Churn} (four
+models) in about 10 minutes. The scripts were first tested on a one-day sample with 8
+shuffle partitions.
+
+\section{Results}
+
+\subsection{Matchmaking: ratings overrate the favorite}
+\label{sec:mm}
+
+Figure~\ref{fig:calib} compares white's actual score with the Elo expected score in bins
+of 0.05, over all 108.9 million games. Ratings clearly predict the winner, but the curve
+is flatter than the diagonal: the favorite scores less than the formula says, and the
+underdog more. Table~\ref{tab:upsets} shows the size: at a gap of 400 points or more,
+the Elo formula gives the weaker player 5.0\%, but they score 10.8\% and win 10.0\% of
+games, twice the prediction. The pattern is the same in every speed (calibration by speed
+is in \texttt{mm\_calibration.csv}).
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.62\textwidth]{calibration.png}
+\caption{Calibration of the Elo formula on Lichess (all speeds, weighted by games). Points
+above the diagonal on the left: underdogs score more than predicted.}
+\label{fig:calib}
+\end{figure}
+
+\begin{table}[!htb]
+\centering
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Rating gap} & \textbf{Games} & \textbf{Elo expected} & \textbf{Underdog score} & \textbf{Underdog wins} \\
+\midrule
+100--199 & 17{,}542{,}241 & 31.0\% & 35.4\% & 33.5\% \\
+200--299 &  6{,}117{,}091 & 20.0\% & 25.5\% & 23.9\% \\
+300--399 &  2{,}333{,}668 & 12.3\% & 18.3\% & 17.0\% \\
+400+     &  2{,}388{,}069 &  5.0\% & 10.8\% & 10.0\% \\
+\bottomrule
+\end{tabular}
+\caption{Upsets by rating gap: the weaker player's expected score (Elo formula), actual
+score, and win rate.}
+\label{tab:upsets}
+\end{table}
+
+Table~\ref{tab:speed} summarizes prediction quality by speed. The Brier score of the Elo
+expectation is about 0.23 in all speeds except UltraBullet, where it is lower because its
+pairings are far more lopsided (mean gap 231 points), which makes results easier to
+predict. White scores 1.2 to 2.1\pp{} above expectation in every speed. Draws are rare
+and grow with skill: 3.2\% of games under 1200, 3.3\% at 1200--1599, 4.0\% at
+1600--1999, and 5.3\% at 2000 and above.
+
+\begin{table}[!htb]
+\centering
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Speed} & \textbf{Games} & \textbf{Brier} & \textbf{White edge} & \textbf{Draws} & \textbf{Mean gap} \\
+\midrule
+UltraBullet &  1{,}122{,}179 & 0.173 & +1.2\pp & 1.2\% & 231 \\
+Bullet      & 39{,}239{,}875 & 0.227 & +1.4\pp & 3.0\% &  88 \\
+Blitz       & 51{,}981{,}961 & 0.229 & +1.8\pp & 4.2\% &  75 \\
+Rapid       & 12{,}800{,}666 & 0.227 & +1.9\pp & 4.2\% &  79 \\
+Classical   &  3{,}778{,}742 & 0.229 & +2.1\pp & 4.3\% &  73 \\
+\bottomrule
+\end{tabular}
+\caption{Prediction quality by speed. Brier: mean squared error of the Elo expectation
+against white's score. White edge: white's actual minus expected score.}
+\label{tab:speed}
+\end{table}
+
+Pairing quality depends on how the game was started (Table~\ref{tab:gap}). Games from the
+regular matchmaking pool are close: the median rating gap is 38 to 46 points and only
+5--7\% of games have a gap over 200. In arena tournaments, players are paired from those
+currently waiting, and four in ten games have a gap over 200 points. These lopsided games
+are exactly where the Elo formula is most wrong. UltraBullet is the exception: its pool is
+small, so even pool games have a median gap of 165.
+
+\begin{table}[!htb]
+\centering
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{\textbf{Matchmaking pool}} & \multicolumn{2}{c}{\textbf{Tournament}} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+\textbf{Speed} & \textbf{Median gap} & \textbf{Gap $>$ 200} & \textbf{Median gap} & \textbf{Gap $>$ 200} \\
+\midrule
+Bullet      &  46 & 6.8\% & 174 & 44.5\% \\
+Blitz       &  38 & 4.7\% & 152 & 39.6\% \\
+Rapid       &  41 & 7.2\% & 150 & 39.4\% \\
+Classical   &  46 & 6.5\% & 189 & 47.8\% \\
+UltraBullet & 165 & 41.8\% & 199 & 49.8\% \\
+\bottomrule
+\end{tabular}
+\caption{Absolute rating gap between the two players (approximate percentiles).}
+\label{tab:gap}
+\end{table}
+
+\subsection{Tilt: performance after losing streaks}
+
+Figure~\ref{fig:tilt} and Table~\ref{tab:tilt} show the mean residual by the streak a
+player brings into the game. With the calibrated expectation, performance falls
+monotonically with each consecutive loss: from $+0.27$\pp{} with no losing streak to
+$-0.44$\pp{} after three losses, $-1.0$\pp{} after five, and $-2.9$\pp{} after six or more.
+The 95\% confidence intervals are below $\pm0.1$\pp{} at every point. Win streaks show the
+mirror image, up to $+3.3$\pp{} after six or more wins.
+
+The gray line shows why the calibration matters. Against the raw Elo formula, losing
+streaks look \emph{harmless}: the residual stays between $+0.07$ and $+0.38$\pp{} up to five
+losses and turns negative only at six or more. The players on long losing streaks are
+increasingly underdogs (their expected score falls from 0.51 to 0.38), and underdogs beat
+the Elo formula, which masks the decline.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.62\textwidth]{tilt.png}
+\caption{Score versus expectation by the streak brought into the game (same session,
+same speed, established games). Error bars: 95\% confidence intervals.}
+\label{fig:tilt}
+\end{figure}
+
+\begin{table}[!htb]
+\centering
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Losses in a row} & \textbf{Games} & \textbf{Score} & \textbf{Expected} & \textbf{Residual} & \textbf{Elo residual} \\
+\midrule
+0  & 129{,}699{,}345 & 0.511 & 0.508 & $+0.27$\pp & $+0.07$\pp \\
+1  &  42{,}084{,}840 & 0.497 & 0.496 & $+0.01$\pp & $+0.17$\pp \\
+2  &  15{,}225{,}302 & 0.482 & 0.484 & $-0.22$\pp & $+0.21$\pp \\
+3  &   6{,}007{,}506 & 0.467 & 0.471 & $-0.44$\pp & $+0.29$\pp \\
+4  &   2{,}541{,}891 & 0.450 & 0.456 & $-0.64$\pp & $+0.38$\pp \\
+5  &   1{,}144{,}292 & 0.429 & 0.439 & $-1.00$\pp & $+0.38$\pp \\
+6+ &   1{,}260{,}765 & 0.354 & 0.384 & $-2.93$\pp & $-0.72$\pp \\
+\bottomrule
+\end{tabular}
+\caption{Performance by losing streak. Residual: score minus the calibrated expectation.
+Elo residual: score minus the Elo formula. Standard errors are at most 0.043\pp.}
+\label{tab:tilt}
+\end{table}
+
+\paragraph{By speed and skill.} The effect is strongest in slow games
+(Figure~\ref{fig:speed}): after four or more losses, the residual is $-0.6$\pp{} in
+UltraBullet, $-0.9$\pp{} in bullet, $-1.6$\pp{} in blitz, $-2.8$\pp{} in rapid, and
+$-6.1$\pp{} in classical, a tenfold range. In classical, even a single loss is followed
+by $-1.3$\pp. Slower games leave more time to dwell on the previous result, and a streak of
+classical games is hours of play. The effect appears at every skill level: after four or
+more losses, $-2.3$\pp{} under 1200, $-1.3$\pp{} at 1200--1599, $-1.0$\pp{} at 1600--1999,
+and $-1.3$\pp{} at 2000+.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.62\textwidth]{tilt_speed.png}
+\caption{Score versus expectation after four or more losses in a row, by speed (95\%
+confidence intervals).}
+\label{fig:speed}
+\end{figure}
+
+\paragraph{Within-player check.} Table~\ref{tab:within} and Figure~\ref{fig:within}
+repeat the analysis with each game compared with the same player's other games
+(Section~\ref{sec:within}). About half of the decline is explained by \emph{which} players
+are on losing streaks: players whose rating is above their current strength lose more and
+underperform in all their games. What remains is a threshold effect in the pooled data:
+streaks of one to four losses show no within-player decline ($\le 0.04$\pp), but after five
+losses the residual is $-0.09$\pp{} and after six or more $-1.39$\pp, about half the
+between-player figure. Win streaks shrink in the same way ($+1.4$\pp{} after six or more).
+
+By speed, the within-player effect survives where the raw effect was largest. After four or
+more losses it is $-3.9$\pp{} in classical and $-1.3$\pp{} in rapid, and in classical it
+grows with every loss ($-0.9$, $-1.4$, $-2.0$, $-3.9$\pp{} after one, two, three, and four or
+more). In blitz it is $-0.5$\pp, and in bullet ($-0.1$\pp) and UltraBullet ($+0.05$\pp) it
+is indistinguishable from zero. Since the check, if anything, understates the effect, we
+conclude that tilt is real in slow games and long streaks, while in fast games the apparent
+decline is mostly a property of the players rather than of the losses.
+
+\begin{table}[!htb]
+\centering
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{\textbf{Residual (pp)}} \\
+\cmidrule(l){3-5}
+\textbf{Losses in a row} & \textbf{Games} & \textbf{Calibrated} & \textbf{Within player} & \textbf{95\% CI} \\
+\midrule
+0  & 129{,}691{,}084 & $+0.28$ & $0.00$  & $\pm0.01$ \\
+1  &  42{,}083{,}125 & $+0.01$ & $+0.04$ & $\pm0.01$ \\
+2  &  15{,}224{,}774 & $-0.22$ & $+0.03$ & $\pm0.02$ \\
+3  &   6{,}007{,}335 & $-0.44$ & $+0.03$ & $\pm0.04$ \\
+4  &   2{,}541{,}798 & $-0.64$ & $+0.04$ & $\pm0.06$ \\
+5  &   1{,}144{,}251 & $-1.00$ & $-0.09$ & $\pm0.08$ \\
+6+ &   1{,}260{,}693 & $-2.93$ & $-1.39$ & $\pm0.08$ \\
+\bottomrule
+\end{tabular}
+\caption{Within-player check (\texttt{TiltWithin.scala}): residual minus the player's mean
+residual over their other established games in that speed. Players with a single
+established game are excluded, so counts differ slightly from Table~\ref{tab:tilt}.}
+\label{tab:within}
+\end{table}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.62\textwidth]{tilt_within.png}
+\caption{After four or more losses in a row: residual against the calibrated expectation
+(gray) and against the player's own other games (orange, 95\% confidence intervals).}
+\label{fig:within}
+\end{figure}
+
+\subsection{Stopping and rage-queue}
+
+Losses end sessions (Figure~\ref{fig:stop}). After a first loss, 31.2\% of players end the
+session, versus 25.5\% after a first win and 26.0\% after a draw: a loss makes stopping
+22\% more likely. The gap holds at every streak length. Stopping becomes less likely as
+any streak grows, because players who are still playing after five games in a row are a
+selected group who play long sessions.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.62\textwidth]{stopping.png}
+\caption{Share of games after which the player ends the session, by the streak this game
+completes (e.g.\ 3 = third loss or win in a row).}
+\label{fig:stop}
+\end{figure}
+
+This also means the players who continue after losses are, by construction, the ones who
+appear in the later rows of Table~\ref{tab:tilt}: every game after a losing streak comes
+from a player who chose to continue.
+
+We found no strong rage-queue effect. Inside a session, the median idle time before the
+next game is 37 seconds after a loss and 40 seconds after a win (quartiles 24--66 and
+26--78 seconds). Waiting longer does not help: after a loss, games started within 15
+seconds have a residual of $-0.6$\pp, but games started after a 5--30 minute pause have
+$-1.4$\pp. After a win the residual also falls with longer pauses (from $+1.1$\pp{} to
+$-0.6$\pp), so a long pause within a session seems to mark a distracted player rather than
+a recovered one.
+
+\subsection{Churn: leaving for good is about activity}
+
+Of the 518{,}741 players with at least 10 games in July and August, 21.3\% play no game in
+September. Churn falls sharply with activity: 46.0\% of players with 10--29 games churn,
+27.1\% with 30--99, 13.1\% with 100--299, and 6.2\% with 300 or more.
+
+Table~\ref{tab:churn} shows the models. Activity alone predicts churn well (AUC 0.903 with
+logistic regression, 0.921 with gradient-boosted trees). Adding the six result and streak
+features improves the AUC by 0.0002 and 0.002. Figure~\ref{fig:churn} shows what the
+gradient-boosted model uses: days since the last game alone carries 72\% of the
+importance, followed by active days (9\%) and rating change (6\%). The streak features ---
+share of sessions ending on a loss, longest losing streak, and residual after three losses
+--- have importance below 0.3\% each.
+
+\begin{table}[!htb]
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Model} & \textbf{Activity (9 features)} & \textbf{+ results and streaks (15)} \\
+\midrule
+Logistic regression    & 0.9031 & 0.9033 \\
+Gradient-boosted trees & 0.9214 & 0.9234 \\
+\bottomrule
+\end{tabular}
+\caption{Test AUC of the churn models (random 20\% of players held out).}
+\label{tab:churn}
+\end{table}
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.62\textwidth]{churn_features.png}
+\caption{Top 10 feature importances of the gradient-boosted churn model.}
+\label{fig:churn}
+\end{figure}
+
+The raw relation between ending sessions on a loss and churning is U-shaped: players
+whose sessions never end on a loss churn at 44\%, those at 40--50\% churn at 15\%, and
+those whose sessions all end on a loss churn at 66\%. Both extremes are mostly players with
+very few sessions, for whom a share of 0 or 1 is easy to reach; once activity is in the
+model, the feature adds nothing.
+
+\section{Discussion}
+
+\paragraph{What a platform could do.}
+\begin{itemize}
+  \item \textbf{Suggest a break after losses in slow games.} In rapid and classical,
+        performance falls with each loss in a row even against the player's own other
+        games. A gentle prompt after two or three losses in these speeds targets the games
+        where the effect is largest; in bullet and blitz it would only matter after long
+        streaks. Because tilt does not drive permanent churn, such a prompt should cost
+        little in retention.
+  \item \textbf{Calibrate before predicting.} The Elo formula underestimates underdogs by
+        up to a factor of two, and four in ten tournament games are lopsided. Any feature
+        that shows win probabilities, or any analysis of player behavior, should use a
+        calibrated expectation; we showed that the naive baseline hides the tilt effect.
+  \item \textbf{Retain on recency, not results.} Whether a player leaves is predicted by
+        how recently and how often they played. Re-engagement should target players who go
+        quiet, not players who lose.
+\end{itemize}
+
+\paragraph{Limitations.}
+\begin{itemize}
+  \item \textbf{Observational data.} We measure associations. The within-player check
+        removes constant differences between players over the three months, but not
+        short-term changes in form:
+        a player who is tired or distracted both loses more and plays worse, without the
+        losses causing anything. ``Tilt'' here means performance after losses, whatever
+        its cause.
+  \item \textbf{Rating dynamics.} Part of the win-streak and loss-streak effects may be
+        ratings lagging a player's current form within the three months.
+  \item \textbf{Definitions.} Sessions use a 30-minute gap and are per speed; a player who
+        switches from blitz to bullet starts a new session. The churn label uses one month
+        after the cutoff, so some ``churned'' players may return later.
+  \item \textbf{Effect sizes versus significance.} With 198 million games, every
+        difference is statistically significant; we therefore report effect sizes in
+        percentage points with confidence intervals and focus on those that are large in
+        practice (several points in slow games).
+  \item \textbf{Period.} Three months of 2019, before the 2020 growth of online chess;
+        results may differ for today's player base.
+\end{itemize}
+
+\section{Conclusion}
+
+Using Spark on 108.9 million Lichess games, we built per-player game histories with
+sessions and streaks and measured performance against a calibrated expected score. Tilt is
+real but narrower than the raw numbers suggest: compared with players' own other games,
+performance falls with each loss in a row in slow games (by 3.9 points after four losses in
+classical) and after long streaks, while in fast games most of the raw decline reflects which
+players are on streaks. Losses also make players
+end their session. But whether a player leaves the platform is a question of activity, not
+of results: tilt costs a session, not a player. A methodological lesson is that the
+standard Elo baseline, miscalibrated on Lichess, would have hidden this effect.
+
+\appendix
+\section{Code and Results}
+
+\begin{itemize}
+  \item \texttt{ingestion/} --- \texttt{download.sh}, \texttt{decompress.sh},
+        \texttt{Ingest.scala}, \texttt{Clean.scala}, \texttt{Profile.scala},
+        \texttt{Snippet.scala}, \texttt{run\_all.sh}, and the ingestion and profiling report.
+  \item \texttt{analytics/PlayerGames.scala} --- per-player histories, sessions, streaks,
+        calibrated expectation (Section~\ref{sec:pg}, \ref{sec:calib}).
+  \item \texttt{analytics/Matchmaking.scala} --- calibration, accuracy, rating gaps, upsets.
+  \item \texttt{analytics/Tilt.scala} --- streaks, speed and band, idle time, stopping.
+  \item \texttt{analytics/TiltWithin.scala} --- within-player robustness check.
+  \item \texttt{analytics/Churn.scala} --- churn features and MLlib models.
+  \item \texttt{analytics/run\_analytics.sh} --- runs the analytics in order (cluster
+        settings; \texttt{CLEAN}, \texttt{OUT}, \texttt{CUTOFF}, \texttt{SHUFFLE} variables
+        for the small test run).
+  \item \texttt{analytics/charts.py} --- draws the figures from the result CSVs.
+  \item \texttt{analytics/results/} --- every result table as CSV (copied from HDFS
+        \texttt{lichess/results}).
+\end{itemize}
+
+{\raggedright
+\begin{thebibliography}{9}
+\bibitem{lichessdb}
+  Lichess.org. Lichess Open Database. \url{https://database.lichess.org/}
+
+\bibitem{elo1978}
+  A.~E.~Elo. \textit{The Rating of Chessplayers, Past and Present}. Arco, 1978.
+
+\bibitem{glickman2012}
+  M.~E.~Glickman. Example of the Glicko-2 system. Boston University, 2012.
+  \url{http://www.glicko.net/glicko/glicko2.pdf}
+
+\bibitem{chowdhary2023}
+  S.~Chowdhary, I.~Iacopini, and F.~Battiston.
+  Quantifying human performance in chess.
+  \textit{Scientific Reports}, 13:2113, 2023.
+  \url{https://doi.org/10.1038/s41598-023-27735-9}
+
+\bibitem{balas2025}
+  B.~Balas.
+  Science of Chess: Winning Streaks, Losing Streaks, and Skill.
+  Lichess blog, 2025.
+  \url{https://lichess.org/@/NDpatzer/blog/science-of-chess-winning-streaks-losing-streaks-and-skill/K4NmnE6b}
+\end{thebibliography}
+}
+
+\end{document}

@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.toc
+
+# data (the raw Lichess dumps are hundreds of GB; see README)
+*.zst
+*.pgn
+!ingestion/snippet/raw_sample.pgn
+*.parquet

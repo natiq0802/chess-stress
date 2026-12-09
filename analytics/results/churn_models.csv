@@ -1,0 +1,5 @@
+model,features,testAUC
+logistic: activity only,9,0.9031
+logistic: activity + results/streaks,15,0.9033
+GBT: activity only,9,0.9214
+GBT: activity + results/streaks,15,0.9234

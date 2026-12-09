@@ -1,0 +1,267 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\newcommand{\tbd}{\textcolor{red}{TBD}}
+
+\lstset{basicstyle=\ttfamily\scriptsize, breaklines=true, frame=single,
+        columns=fullflexible, keepspaces=true}
+
+\tikzset{
+  box/.style={draw, rounded corners, align=center, minimum height=1cm,
+              text width=2.4cm, font=\small},
+  store/.style={box, fill=gray!12},
+  arr/.style={-{Stealth[length=2.2mm]}, thick},
+}
+
+\title{Chess Stress: Data Ingestion, Profiling, and Cleaning\\[2pt]\large Lichess Open Database}
+\author{Natiq Khan\\[2pt]\small Course project, Big Data Application Development (CSCI-GA.2437), New York University}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\section{Data Source}
+
+\begin{center}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{11.6cm}@{}}
+\toprule
+\textbf{Dataset} & Lichess Open Database --- standard rated games \\
+\textbf{Link} & \url{https://database.lichess.org/} \\
+\textbf{Owner / license} & Lichess.org; public, CC0 \\
+\textbf{Format} & PGN text, one file per month, Zstandard-compressed (\texttt{.pgn.zst}) \\
+\textbf{Months used} & July, August, and September 2019 \\
+\textbf{Size} & 3 files, 32.2\,GB compressed (231.4\,GB as plain PGN); 109{,}469{,}619 games \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each game is a block of \texttt{[Key "Value"]} header lines followed by the move
+text. Since April 2017, every move carries a \texttt{[\%clk h:mm:ss]} comment with the
+player's remaining time. About 6\% of games also carry engine evaluations
+(\texttt{[\%eval]}). A raw record (move text shortened):
+
+\begin{lstlisting}
+[Event "Rated Blitz tournament https://lichess.org/tournament/5iQ8LWJl"]
+[Site "https://lichess.org/jCJpQRDp"]
+[Date "2019.07.01"]
+[Round "-"]
+[White "Petersacs"]
+[Black "Patralgan"]
+[Result "1-0"]
+[UTCDate "2019.07.01"]
+[UTCTime "00:00:04"]
+[WhiteElo "2011"]
+[BlackElo "2025"]
+[WhiteRatingDiff "+13"]
+[BlackRatingDiff "-13"]
+[ECO "C44"]
+[Opening "Scotch Game"]
+[TimeControl "180+0"]
+[Termination "Normal"]
+
+1. e4 { [%clk 0:03:00] } e5 { [%clk 0:03:00] } 2. Nf3 { [%clk 0:02:59] } Nc6 { [%clk 0:03:00] } 3. d4 { [%clk 0:02:59] } Nf6 { [%clk 0:02:59] } ... 1-0
+\end{lstlisting}
+
+\section{Pipeline}
+
+All code is Scala run with \texttt{spark-shell} on NYU Dataproc (Spark 3.5.3).
+\texttt{run\_all.sh} runs every step in order.
+
+\begin{center}
+\begin{tikzpicture}[node distance=0.5cm]
+  \node[box] (a) {Lichess\\(HTTPS)};
+  \node[store, right=of a] (b) {HDFS\\\texttt{lichess/raw} (.zst)\\$\downarrow$ \texttt{zstd -d}\\\texttt{lichess/pgn}};
+  \node[box, right=of b] (c) {\texttt{Ingest.scala}\\parse games};
+  \node[store, right=of c] (d) {HDFS\\\texttt{lichess/parsed}\\(Parquet)};
+  \node[box, below=0.8cm of d] (e) {\texttt{Clean.scala}\\filter, normalize};
+  \node[store, left=of e] (f) {HDFS\\\texttt{lichess/clean}\\(Parquet)};
+  \node[box, left=of f] (g) {\texttt{Profile.scala}\\(run on parsed\\and clean)};
+
+  \draw[arr] (a) -- node[below, font=\scriptsize]{curl} (b);
+  \draw[arr] (b) -- (c);
+  \draw[arr] (c) -- (d);
+  \draw[arr] (d) -- (e);
+  \draw[arr] (e) -- (f);
+  \draw[arr] (f) -- (g);
+\end{tikzpicture}
+\end{center}
+
+\subsection*{Ingestion (\texttt{download.sh}, \texttt{decompress.sh}, \texttt{Ingest.scala})}
+
+\begin{itemize}
+  \item \textbf{Download.} \texttt{curl} streams each monthly file straight into HDFS
+        (\texttt{hdfs dfs -put -}), so nothing is stored on the master node's disk.
+  \item \textbf{Decompress.} A \texttt{.zst} file is not splittable: Spark reads it
+        with a single task. Our first run on the compressed files made no progress
+        in almost two hours (three tasks, one of which was restarted when its
+        preemptible worker was reclaimed; Section~\ref{sec:cluster}). \texttt{decompress.sh} therefore streams
+        each file through \texttt{zstd -d} back into HDFS as plain text, which Hadoop
+        splits into 128\,MB blocks, so the parse runs as many parallel tasks.
+  \item \textbf{Splitting into games.} Reading the file line by line would scatter one
+        game over many records. Instead, the Hadoop record delimiter is set to
+        \texttt{"\textbackslash n\textbackslash n[Event "}, so each RDD element is one
+        complete game.
+  \item \textbf{Parsing.} Each game is parsed into a \texttt{Game} case class: all
+        header fields as strings, the number of moves (plies), the per-move clock times
+        split into white and black arrays (in seconds), and whether the game has
+        evaluations. Records that cannot be parsed are counted with a Spark
+        accumulator; no rows are removed at this stage.
+  \item \textbf{Block boundaries.} A game that crosses a block boundary is read
+        completely by the task of the block where it starts, and skipped by the next
+        one. We checked this on a 144\,MB sample split into 145 pieces: the same
+        68{,}109 games came out, none lost or duplicated.
+  \item \textbf{Output.} Parquet, partitioned by month (taken from \texttt{UTCDate}).
+\end{itemize}
+
+\subsection*{Profiling (\texttt{Profile.scala})}
+
+The same script profiles the parsed table and the cleaned table, and writes each
+result to HDFS as a CSV. For every column it reports the missing values (null,
+empty, or \texttt{?}), approximate distinct count, and the most common values;
+numeric columns and array lengths also get min, max, mean, standard deviation, and
+quartiles. It also reports how many games each player plays.
+
+\subsection*{Cleaning (\texttt{Clean.scala})}
+
+Each invalid game is labeled with the first rule it fails, so every removed game
+is counted once (Table~\ref{tab:drops}). Duplicate game IDs are then removed, and
+the remaining columns are normalized:
+
+\begin{itemize}
+  \item \textbf{Speed:} extracted from the event name (e.g.\ \texttt{Rated Blitz
+        tournament https://...} $\rightarrow$ \texttt{blitz}, plus an
+        \texttt{isTournament} flag). The raw event field has a different value for
+        every tournament.
+  \item \textbf{Player IDs:} Lichess usernames are case-insensitive, so they are
+        lowercased.
+  \item \textbf{Types:} ratings and rating changes to integers (dropping the
+        \texttt{+} sign), result to the white player's score (1, 0.5, 0), date and time
+        to a UTC timestamp, time control (\texttt{180+2}) to base and increment
+        seconds.
+  \item \textbf{Missing markers:} \texttt{?} in ECO code and opening becomes null; the
+        opening family is the part of the opening name before the colon.
+\end{itemize}
+
+\section{Results}
+
+\subsection*{Data at each stage}
+
+\begin{center}
+\begin{tabular}{@{}lllrr@{}}
+\toprule
+\textbf{Stage} & \textbf{HDFS path} & \textbf{Format} & \textbf{Size} & \textbf{Games} \\
+\midrule
+Raw download   & \texttt{lichess/raw}    & PGN, zstd       & 32.2\,GB  & --- \\
+Decompressed   & \texttt{lichess/pgn}    & PGN text        & 231.4\,GB & --- \\
+Parsed         & \texttt{lichess/parsed} & Parquet (snappy) & 15.9\,GB & 109{,}469{,}619 \\
+Clean          & \texttt{lichess/clean}  & Parquet (snappy) & 16.2\,GB & 108{,}923{,}423 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Ingestion found \textbf{no unparseable records}, and the games per month
+(35{,}728{,}182 / 36{,}745{,}427 / 36{,}996{,}010) match the counts Lichess publishes
+for each file exactly. The clean games start between 2019-07-01 00:00:00 and
+2019-09-30 23:59:59 UTC. With 32 executor cores, ingest took 21 minutes, cleaning
+6 minutes, and the two profiling runs 8 and 18 minutes.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Drop rule (first failed)} & \textbf{Games} & \textbf{\%} \\
+\midrule
+Abandoned       & 235{,}892 & 0.215 \\
+Correspondence (no clock)              & 176{,}027 & 0.161 \\
+Missing rating change                  &  46{,}756 & 0.043 \\
+Unfinished (result \texttt{*})         &  46{,}535 & 0.043 \\
+Bot player                             &  26{,}352 & 0.024 \\
+No moves                               &  11{,}055 & 0.010 \\
+Rules infraction                       &   3{,}579 & 0.003 \\
+Missing rating / bad timestamp         &         0 & 0     \\
+Duplicate game ID                      &         0 & 0     \\
+\midrule
+\textbf{Kept}                          & \textbf{108{,}923{,}423} & \textbf{99.501} \\
+\bottomrule
+\end{tabular}
+\caption{Games removed by each cleaning rule (Clean.scala, out of 109{,}469{,}619).}
+\label{tab:drops}
+\end{table}
+
+\subsection*{What profiling showed, and what we did about it}
+
+\begin{itemize}
+  \item \textbf{Missing values.} In the parsed table, 105{,}525 games (0.096\%) have
+        no rating change and 149{,}852 (0.137\%) have \texttt{?} as opening; none of
+        these games passes the drop rules. After cleaning, every column is complete except titles (expected: most
+        players have none) and the black clock of 10{,}167 games in which only white
+        moved.
+  \item \textbf{Event field.} It has 40{,}749 distinct values because each
+        tournament adds its URL. After normalization, \texttt{speed} has 5 values
+        (blitz 47.7\%, bullet 36.0\%, rapid 11.8\%, classical 3.5\%, ultrabullet
+        1.0\%) and 10.7\% of games are tournament games.
+  \item \textbf{Default rating.} 1500 is the most common rating (0.47\% of white
+        players, four times any other value). It is the starting rating of a new
+        account, so these games involve provisional ratings; we keep them but will
+        treat them separately in the analysis.
+  \item \textbf{Usernames.} 885{,}944 distinct names collapse to 885{,}152 when
+        lowercased: 792 names differ from another only by letter case, which is why
+        player IDs are lowercase.
+  \item \textbf{Players.} The clean data has 867{,}822 players. The number of games
+        per player is very skewed: median 49, 99th percentile 2{,}424, maximum
+        22{,}532 in 92 days. Per-player statistics will need minimum-game
+        thresholds.
+  \item \textbf{Outcomes and clocks.} White scores 0.52 on average (49.8\% wins,
+        46.4\% losses, 3.8\% draws). 34.1\% of clean games end on time, and the most
+        common time control is 1 minute with no increment (about 26\%), so the clock data
+        will matter for the tilt analysis.
+\end{itemize}
+
+\subsection*{Running on the shared cluster}
+\label{sec:cluster}
+
+Three problems came up on NYU Dataproc and shaped the final scripts:
+\begin{itemize}
+  \item \textbf{Unsplittable input.} Reading \texttt{.zst} gave one task per month;
+        the cluster default of 2 single-core executors made this worse. Decompressing
+        to plain text gave 1{,}700 tasks, and \texttt{run\_all.sh} requests 8
+        executors with 4 cores each.
+  \item \textbf{3\,GB memory limit per user on the master node.} The Spark driver
+        runs there in client mode and was killed twice by the kernel during
+        profiling, which runs many jobs whose UI history the driver keeps. The
+        driver now has a 1.2\,GB heap and keeps little UI history; all large
+        computation stays on the executors.
+  \item \textbf{Parallel uploads.} Two downloads of the same month wrote the same
+        temporary file, and three decompressions at once exceeded the memory limit.
+        Both scripts now process one month at a time, skip finished months, and stop
+        on any error; \texttt{run\_all.sh} skips ingest if its output is complete.
+\end{itemize}
+
+\section{Files}
+
+\begin{itemize}
+  \item \texttt{download.sh} --- downloads the monthly files into HDFS
+  \item \texttt{decompress.sh} --- decompresses them to splittable plain text
+  \item \texttt{Ingest.scala} --- parses raw PGN into Parquet
+  \item \texttt{Profile.scala} --- column profiling (parsed and clean tables)
+  \item \texttt{Clean.scala} --- drop rules, deduplication, normalization
+  \item \texttt{run\_all.sh} --- runs the full pipeline
+  \item \texttt{Snippet.scala} --- exports the sample rows below
+  \item \texttt{snippet/} --- 3 raw games (\texttt{raw\_sample.pgn}) and 20 rows of
+        the parsed and clean tables (CSV; clock arrays as space-separated seconds)
+  \item \texttt{profiles/} --- every profiling and cleaning output as CSV
+        (\texttt{parsed/}, \texttt{clean/}, \texttt{cleaning/})
+\end{itemize}
+
+\end{document}

@@ -1,0 +1,16 @@
+feature,gbtImportance,logisticCoefStandardized
+daysSinceLast,0.7187,1.2224
+activeDays,0.0929,-1.3655
+ratingChange,0.0595,0.0518
+lastMonthShare,0.0481,0.056
+sessions,0.0434,0.4935
+meanElo,0.0107,-0.0741
+games,0.0048,0.0014
+meanScore,0.0044,0.0296
+meanResidual,0.0041,-0.0797
+blitzShare,0.0036,-0.0875
+bulletShare,0.0033,-0.0803
+shareSessionsEndOnLoss,0.0028,0.0407
+maxLossStreak,0.0019,0.0731
+gamesPerSession,0.0013,0.0723
+residualAfter3Losses,5.0E-4,-0.0069
